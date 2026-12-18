@@ -1,0 +1,551 @@
+Attribute VB_Name = "ExcelTools"
+Option Explicit
+' ============================================================
+' 엑셀 도구 모음 v3 - PERSONAL.XLSB용 (가져오기용)
+' 넣는 곳: Alt+F11 > 기존 모듈 전부 삭제 > 파일 > 가져오기 > 이 파일 선택
+' v2에서 고친 것:
+'  1) 이동 기록: 선형 스택 + 앞으로/뒤로 제대로 동작. 중간에서 새 갈래를 타면
+'     그 뒤 기록만 자르고, 뒤로 가면 앞으로 기록이 그대로 남아요.
+'  2) 여러 개 참조: 한 수식이 여러 셀을 참조하면 번호를 골라서 이동해요.
+'     1개면 바로 이동, 2개 이상이면 선택창이 떠요.
+'  3) 양방향 2~4단계: 선행은 현재 셀 수식을 직접 파싱, 종속은 인덱스로 찾아요.
+'     Precedents/Dependents/NavigateArrow는 안 써요.
+'  4) 색만 복사/붙여넣기: 채우기(Ctrl+Alt+C/B), 글자색, 한 번에(Ctrl+Alt+Q/W) - 테두리·글꼴 안 건드림.
+'  5) 버벅임/무거워짐 방지: 종속 인덱스를 메모리에 한 번만 만들고 재사용해요.
+'     셀에 아무것도 안 쓰고, 시트도 안 만들고, 이동할 때만 화면·이벤트를 잠깐 꺼요.
+' ============================================================
+
+Public PickedFill As Variant
+Public PickedFont As Variant
+
+' ---------- 이동 ----------
+Sub GotoExact(tgt As Range)
+    Dim calc As Long
+    If tgt Is Nothing Then Exit Sub
+    On Error Resume Next
+    calc = Application.Calculation
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+    Application.Calculation = xlCalculationManual
+    If tgt.Parent.Visible <> xlSheetVisible Then tgt.Parent.Visible = xlSheetVisible
+    tgt.Parent.Activate
+    tgt.Select
+    ActiveWindow.ScrollRow = Application.Max(1, tgt.Row - 2)
+    ActiveWindow.ScrollColumn = Application.Max(1, tgt.Column - 1)
+    tgt.Select
+    Application.Calculation = calc
+    Application.EnableEvents = True
+    Application.ScreenUpdating = True
+    On Error GoTo 0
+    Application.StatusBar = "이동 완료: " & tgt.Parent.Name & "!" & tgt.Address(False, False)
+End Sub
+
+Sub 테스트()
+    MsgBox "매크로가 실행됐어요. 현재 셀: " & ActiveCell.Parent.Name & "!" & ActiveCell.Address(False, False)
+End Sub
+
+' ---------- 참조 파싱 ----------
+' 수식에서 참조를 뽑아요. '시트'!A1, 시트!$A$1, A1, $A1, A1:B10 형태를 다뤄요.
+' 외부 워크북([책]시트!A1)과 이름 정의는 건너뛰어요.
+Function ParseRefsToKeys(f As String, defaultSheet As String) As Collection
+    Dim col As New Collection
+    Dim re As Object, m As Object, mm As Object
+    Dim sh As String, a1 As String, a2 As String, key As String
+    Dim r1 As Long, c1 As Long, r2 As Long, c2 As Long, n As Long
+    Dim i As Long, j As Long
+    Dim seen As Object
+    Set seen = CreateObject("Scripting.Dictionary")
+    If Len(f) = 0 Then Set ParseRefsToKeys = col: Exit Function
+    If Left(f, 1) <> "=" Then Set ParseRefsToKeys = col: Exit Function
+    If InStr(f, "[") > 0 Then
+        ' 외부 워크북 참조가 섞여 있으면 그 부분은 건너뛰고 나머지만 봐요.
+    End If
+    Set re = CreateObject("VBScript.RegExp")
+    re.Global = True
+    re.IgnoreCase = True
+    ' 시트 지정 참조: '시트'!A1, 시트!A1, '시트'!A1:B10
+    re.Pattern = "('[^']+'|[A-Za-z0-9_\.]+)!\$?([A-Z]{1,3})\$?([0-9]+)(?::\$?([A-Z]{1,3})\$?([0-9]+))?"
+    Set m = re.Execute(f)
+    For Each mm In m
+        sh = mm.SubMatches(0)
+        If Left(sh, 1) = "'" Then sh = Mid(sh, 2, Len(sh) - 2)
+        a1 = UCase(mm.SubMatches(1)) & mm.SubMatches(2)
+        If mm.SubMatches(3) <> "" Then
+            a2 = UCase(mm.SubMatches(3)) & mm.SubMatches(4)
+            key = sh & "!" & a1 & ":" & a2
+            ' 범위 셀 수가 20개 이하면 낱개로 펼치고, 크면 범위 하나로 둬요.
+            On Error Resume Next
+            r1 = CLng(mm.SubMatches(2)): c1 = Range(a1).Column
+            r2 = CLng(mm.SubMatches(4)): c2 = Range(a2).Column
+            n = (Abs(r2 - r1) + 1) * (Abs(c2 - c1) + 1)
+            On Error GoTo 0
+            If n > 0 And n <= 20 Then
+                For i = Application.Min(r1, r2) To Application.Max(r1, r2)
+                    For j = Application.Min(c1, c2) To Application.Max(c1, c2)
+                        key = sh & "!" & Cells(i, j).Address(False, False)
+                        If Not seen.Exists(key) Then seen.Add key, 1: col.Add key
+                    Next j
+                Next i
+            Else
+                If Not seen.Exists(key) Then seen.Add key, 1: col.Add key
+            End If
+        Else
+            key = sh & "!" & a1
+            If Not seen.Exists(key) Then seen.Add key, 1: col.Add key
+        End If
+    Next mm
+    ' 같은 시트 참조: A1, $A$1 (앞에 연산자나 괄호·쉼표가 오는 것만)
+    re.Pattern = "(^|[^A-Za-z0-9_\$\.])\$?([A-Z]{1,3})\$?([0-9]+)(?::\$?([A-Z]{1,3})\$?([0-9]+))?"
+    Set m = re.Execute(f)
+    For Each mm In m
+        ' 이미 시트 지정으로 잡힌 것은 중복이라 건너뛰어요 (같은 주소면 seen이 막아요).
+        a1 = UCase(mm.SubMatches(1)) & mm.SubMatches(2)
+        ' 함수 이름 오인 방지: LOG10, A1 같은 함수 뒤 숫자는 이미 위에서 걸러져요.
+        ' 단, R1C1 형태나 날짜는 아니에요. 주소가 유효한지 확인해요.
+        On Error Resume Next
+        If Range(a1).Row > 0 Then
+            If mm.SubMatches(3) <> "" Then
+                a2 = UCase(mm.SubMatches(3)) & mm.SubMatches(4)
+                key = defaultSheet & "!" & a1 & ":" & a2
+                r1 = CLng(mm.SubMatches(2)): c1 = Range(a1).Column
+                r2 = CLng(mm.SubMatches(4)): c2 = Range(a2).Column
+                n = (Abs(r2 - r1) + 1) * (Abs(c2 - c1) + 1)
+                If n > 0 And n <= 20 Then
+                    For i = Application.Min(r1, r2) To Application.Max(r1, r2)
+                        For j = Application.Min(c1, c2) To Application.Max(c1, c2)
+                            key = defaultSheet & "!" & Cells(i, j).Address(False, False)
+                            If Not seen.Exists(key) Then seen.Add key, 1: col.Add key
+                        Next j
+                    Next i
+                Else
+                    If Not seen.Exists(key) Then seen.Add key, 1: col.Add key
+                End If
+            Else
+                key = defaultSheet & "!" & a1
+                If Not seen.Exists(key) Then seen.Add key, 1: col.Add key
+            End If
+        End If
+        On Error GoTo 0
+    Next mm
+    Set ParseRefsToKeys = col
+End Function
+
+' ---------- 종속 인덱스 (메모리에만, 파일에 안 써요) ----------
+' 전체 수식을 한 번만 배열로 읽어서, "참조셀 -> 종속셀들" 사전을 만들어요.
+' 셀 하나하나를 Range로 도는 v2 방식보다 훨씬 빨라요.
+Function GetDepIndex(Optional force As Boolean = False) As Object
+    Static idx As Object
+    Static idxWB As String
+    Dim ws As Worksheet, arr As Variant
+    Dim i As Long, j As Long, f As String
+    Dim refs As Collection, k As Variant, depKey As String
+    Dim lst As Collection
+    If Not force And Not idx Is Nothing Then
+        If idxWB = ActiveWorkbook.FullName Then Set GetDepIndex = idx: Exit Function
+    End If
+    Set idx = CreateObject("Scripting.Dictionary")
+    idxWB = ActiveWorkbook.FullName
+    For Each ws In ActiveWorkbook.Worksheets
+        On Error Resume Next
+        arr = ws.UsedRange.Formula
+        On Error GoTo 0
+        If Not IsArray(arr) Then
+            ' UsedRange가 셀 하나면 Formula가 배열이 아니라 값으로 와요.
+            If VarType(arr) = vbString And Left(CStr(arr), 1) = "=" Then
+                depKey = ws.Name & "!" & ws.UsedRange.Address(False, False)
+                Set refs = ParseRefsToKeys(CStr(arr), ws.Name)
+                For Each k In refs
+                    If InStr(CStr(k), ":") > 0 Then k = Split(CStr(k), ":")(0)
+                    If Not idx.Exists(CStr(k)) Then
+                        Set lst = New Collection
+                        idx.Add CStr(k), lst
+                    Else
+                        Set lst = idx(CStr(k))
+                    End If
+                    On Error Resume Next
+                    lst.Add depKey, depKey
+                    On Error GoTo 0
+                Next k
+            End If
+        Else
+            For i = 1 To UBound(arr, 1)
+                For j = 1 To UBound(arr, 2)
+                    If VarType(arr(i, j)) = vbString Then
+                        f = CStr(arr(i, j))
+                        If Left(f, 1) = "=" Then
+                            depKey = ws.Name & "!" & ws.Cells(ws.UsedRange.Row + i - 1, ws.UsedRange.Column + j - 1).Address(False, False)
+                            Set refs = ParseRefsToKeys(f, ws.Name)
+                            For Each k In refs
+                                If InStr(CStr(k), ":") > 0 Then
+                                    ' 범위 참조는 첫 셀만 인덱스에 넣어 이동이 엉뚱해지지 않게 해요.
+                                    k = Split(CStr(k), ":")(0)
+                                End If
+                                If Not idx.Exists(CStr(k)) Then
+                                    Set lst = New Collection
+                                    idx.Add CStr(k), lst
+                                Else
+                                    Set lst = idx(CStr(k))
+                                End If
+                                On Error Resume Next
+                                lst.Add depKey, depKey
+                                On Error GoTo 0
+                            Next k
+                        End If
+                    End If
+                Next j
+            Next i
+        End If
+    Next ws
+    Set GetDepIndex = idx
+End Function
+
+Sub 인덱스_다시만들기()
+    Dim idx As Object
+    Set idx = GetDepIndex(True)
+    Application.StatusBar = "종속 인덱스를 다시 만들었어요. 참조 셀 " & idx.Count & "개."
+    MsgBox "종속 인덱스를 다시 만들었어요. 참조 셀 " & idx.Count & "개."
+End Sub
+
+Function GetDependentsList(cell As Range) As Collection
+    Dim idx As Object, col As New Collection
+    Dim key As String, lst As Collection, v As Variant
+    key = cell.Parent.Name & "!" & cell.Address(False, False)
+    Set idx = GetDepIndex(False)
+    If idx.Exists(key) Then
+        Set lst = idx(key)
+        For Each v In lst
+            col.Add CStr(v)
+        Next v
+    Else
+        ' 인덱스가 오래됐을 수 있어요. 한 번만 다시 만들고 다시 찾아요.
+        Set idx = GetDepIndex(True)
+        If idx.Exists(key) Then
+            Set lst = idx(key)
+            For Each v In lst
+                col.Add CStr(v)
+            Next v
+        End If
+    End If
+    Set GetDependentsList = col
+End Function
+
+Function GetPrecedentsList(cell As Range) As Collection
+    If Left(cell.Formula, 1) = "=" Then
+        Set GetPrecedentsList = ParseRefsToKeys(CStr(cell.Formula), cell.Parent.Name)
+    Else
+        Set GetPrecedentsList = New Collection
+    End If
+End Function
+
+Sub 종속셀_확인()
+    Dim col As Collection
+    Dim msg As String
+    Dim i As Long
+    Set col = GetDependentsList(ActiveCell)
+    If col.Count = 0 Then
+        MsgBox "이 셀의 종속 셀이 없어요: " & ActiveCell.Parent.Name & "!" & ActiveCell.Address(False, False)
+        Exit Sub
+    End If
+    msg = "현재: " & ActiveCell.Parent.Name & "!" & ActiveCell.Address(False, False) & " (" & ActiveCell.Formula & ")" & vbCrLf & "종속 " & col.Count & "개:" & vbCrLf
+    For i = 1 To col.Count
+        msg = msg & i & ". " & col(i) & vbCrLf
+        If i >= 20 Then msg = msg & "... 외 " & (col.Count - 20) & "개": Exit For
+    Next i
+    MsgBox msg
+End Sub
+
+Sub 이동_진단()
+    Dim pre As Collection, dep As Collection
+    Dim idx As Object
+    Set pre = GetPrecedentsList(ActiveCell)
+    Set dep = GetDependentsList(ActiveCell)
+    Set idx = GetDepIndex(False)
+    MsgBox "현재: " & ActiveCell.Parent.Name & "!" & ActiveCell.Address(False, False) & vbCrLf _
+        & "수식: " & ActiveCell.Formula & vbCrLf _
+        & "선행 " & pre.Count & "개 / 종속 " & dep.Count & "개" & vbCrLf _
+        & "인덱스 참조 셀 " & idx.Count & "개 (오래됐으면 Ctrl+Alt+R)"
+End Sub
+
+' ---------- 이동 본체: 기록 스택 + 선택 이동 ----------
+Sub StepMove(ByVal dir As Long)
+    Static hist(1 To 200) As String
+    Static hPos As Long
+    Static hCount As Long
+    Dim tgt As Range, tgtKey As String
+    Dim curKey As String, parts() As String
+    Dim i As Long, k As Long
+    Dim cands As Collection, choice As String, n As Long
+    Dim listStr As String
+
+    If Selection.Cells.Count <> 1 Then
+        MsgBox "셀 하나만 선택해주세요."
+        Exit Sub
+    End If
+    curKey = ActiveCell.Parent.Name & "!" & ActiveCell.Address(False, False)
+
+    If hCount = 0 Then
+        hist(1) = curKey: hPos = 1: hCount = 1
+    Else
+        k = 0
+        For i = 1 To hCount
+            If hist(i) = curKey Then k = i
+        Next i
+        If k > 0 Then hPos = k
+        ' 기록에 없는 셀에서 시작하면, 그 셀을 현재 위치로 붙여요. 앞 기록은 지우지 않아요.
+        If k = 0 Then
+            hCount = hPos
+            If hCount = 200 Then
+                For i = 1 To 199: hist(i) = hist(i + 1): Next i
+                hCount = 199: hPos = 199
+            End If
+            hCount = hCount + 1: hist(hCount) = curKey: hPos = hCount
+        End If
+    End If
+
+    ' 뒤로: 기록이 있으면 기록대로 가요. 새로 찾지 않아요.
+    If dir < 0 And hPos > 1 Then
+        hPos = hPos - 1
+        parts = Split(hist(hPos), "!")
+        On Error Resume Next
+        Set tgt = ActiveWorkbook.Sheets(parts(0)).Range(parts(1))
+        On Error GoTo 0
+        If tgt Is Nothing Then MsgBox "기록에 있는 셀을 못 찾았어요: " & hist(hPos): Exit Sub
+        GotoExact tgt
+        Application.StatusBar = "이동 완료: " & hist(hPos) & " (" & hPos & "/" & hCount & ")"
+        Exit Sub
+    End If
+    ' 앞으로: 기록이 있으면 기록대로 가요.
+    If dir > 0 And hPos < hCount Then
+        hPos = hPos + 1
+        parts = Split(hist(hPos), "!")
+        On Error Resume Next
+        Set tgt = ActiveWorkbook.Sheets(parts(0)).Range(parts(1))
+        On Error GoTo 0
+        If tgt Is Nothing Then MsgBox "기록에 있는 셀을 못 찾았어요: " & hist(hPos): Exit Sub
+        GotoExact tgt
+        Application.StatusBar = "이동 완료: " & hist(hPos) & " (" & hPos & "/" & hCount & ")"
+        Exit Sub
+    End If
+
+    ' 기록 끝에 왔으면 새로 확장해요. 2~4단계는 이걸 반복하면 돼요.
+    If dir < 0 Then
+        Set cands = GetPrecedentsList(ActiveCell)
+    Else
+        Set cands = GetDependentsList(ActiveCell)
+    End If
+    If cands.Count = 0 Then
+        If dir < 0 Then MsgBox "더 갈 선행 셀이 없어요." Else MsgBox "더 갈 종속 셀이 없어요."
+        Exit Sub
+    End If
+    If cands.Count = 1 Then
+        tgtKey = CStr(cands(1))
+    Else
+        listStr = "현재: " & curKey & vbCrLf & vbCrLf
+        For i = 1 To cands.Count
+            listStr = listStr & i & ". " & CStr(cands(i)) & vbCrLf
+            If i >= 20 Then listStr = listStr & "... 외 " & (cands.Count - 20) & "개": Exit For
+        Next i
+        listStr = listStr & vbCrLf & "번호를 입력하세요 (취소는 비워두기)."
+        If dir < 0 Then
+            choice = InputBox(listStr, "선행 셀 선택 (" & cands.Count & "개)")
+        Else
+            choice = InputBox(listStr, "종속 셀 선택 (" & cands.Count & "개)")
+        End If
+        If Trim(choice) = "" Then Exit Sub
+        If Not IsNumeric(choice) Then MsgBox "숫자를 입력해주세요.": Exit Sub
+        n = CLng(choice)
+        If n < 1 Or n > cands.Count Then MsgBox "1~" & cands.Count & " 사이의 번호를 입력해주세요.": Exit Sub
+        tgtKey = CStr(cands(n))
+    End If
+
+    ' 범위 키("시트!A1:B10")면 첫 셀로 가요.
+    If InStr(tgtKey, ":") > 0 Then tgtKey = Split(tgtKey, ":")(0)
+    parts = Split(tgtKey, "!")
+    On Error Resume Next
+    Set tgt = ActiveWorkbook.Sheets(parts(0)).Range(parts(1))
+    On Error GoTo 0
+    If tgt Is Nothing Then MsgBox "이동할 셀을 못 찾았어요: " & tgtKey: Exit Sub
+
+    ' 앞으로 기록을 자르고 새 갈래를 붙여요. 뒤 기록은 그대로 남아요.
+    hCount = hPos
+    If hCount = 200 Then
+        For i = 1 To 199: hist(i) = hist(i + 1): Next i
+        hCount = 199: hPos = 199
+    End If
+    hCount = hCount + 1
+    hist(hCount) = tgt.Parent.Name & "!" & tgt.Address(False, False)
+    hPos = hCount
+    GotoExact tgt
+    Application.StatusBar = "이동 완료: " & hist(hPos) & " (" & hPos & "/" & hCount & ")"
+End Sub
+
+Sub StepPrev()
+    StepMove -1
+End Sub
+
+Sub StepNext()
+    StepMove 1
+End Sub
+
+' ===== 색만 담기 / 붓기 (채우기 색만, 테두리·글꼴 안 건드림) =====
+Sub 색_담기()
+    If ActiveCell.Interior.ColorIndex = xlNone Then
+        PickedFill = "없음"
+    Else
+        PickedFill = ActiveCell.Interior.Color
+    End If
+    Application.StatusBar = "채우기 색을 담았어요. (Ctrl+Alt+B로 붓기)"
+End Sub
+
+Sub 색_붓기()
+    If IsEmpty(PickedFill) Then
+        MsgBox "먼저 색_담기를 실행해주세요."
+        Exit Sub
+    End If
+    If PickedFill = "없음" Then
+        Selection.Interior.Pattern = xlNone
+    Else
+        Selection.Interior.Color = PickedFill
+    End If
+    Application.StatusBar = "채우기 색을 붓기했어요."
+End Sub
+
+Sub 글자색_담기()
+    PickedFont = ActiveCell.Font.Color
+    Application.StatusBar = "글자 색을 담았어요."
+End Sub
+
+Sub 글자색_붓기()
+    If IsEmpty(PickedFont) Then
+        MsgBox "먼저 글자색_담기를 실행해주세요."
+        Exit Sub
+    End If
+    Selection.Font.Color = PickedFont
+End Sub
+
+
+' ===== 색만 한 번에 담기 / 붓기 (채우기+글자색만, 테두리·글꼴 안 건드림) =====
+Sub 색_한번에담기()
+    If ActiveCell.Interior.ColorIndex = xlNone Then
+        PickedFill = "없음"
+    Else
+        PickedFill = ActiveCell.Interior.Color
+    End If
+    PickedFont = ActiveCell.Font.Color
+    Application.StatusBar = "채우기+글자 색을 담았어요. (Ctrl+Alt+W로 붓기)"
+End Sub
+
+Sub 색_한번에붓기()
+    If IsEmpty(PickedFill) And IsEmpty(PickedFont) Then
+        MsgBox "먼저 색_한번에담기를 실행해주세요."
+        Exit Sub
+    End If
+    If Not IsEmpty(PickedFill) Then
+        If PickedFill = "없음" Then
+            Selection.Interior.Pattern = xlNone
+        Else
+            Selection.Interior.Color = PickedFill
+        End If
+    End If
+    If Not IsEmpty(PickedFont) Then
+        Selection.Font.Color = PickedFont
+    End If
+    Application.StatusBar = "채우기+글자 색을 붓기했어요."
+End Sub
+
+' ===== 종속셀 4단계까지 목록으로 뽑기 (인덱스 사용, 셀에 하나씩 안 써요) =====
+Sub 종속셀_4단계목록()
+    Dim tgt As Range
+    Dim outWs As Worksheet, r As Long
+    Dim visited As Object, pathDict As Object
+    Dim frontier As Collection, nextFrontier As Collection
+    Dim key As Variant, newKey As String, depCol As Collection
+    Dim lvl As Long, i As Long, total As Long
+    Dim outArr() As Variant, outCount As Long
+    If Selection.Cells.Count <> 1 Then
+        MsgBox "셀 하나만 선택해주세요."
+        Exit Sub
+    End If
+    Set tgt = ActiveCell
+    Set visited = CreateObject("Scripting.Dictionary")
+    Set pathDict = CreateObject("Scripting.Dictionary")
+    Set frontier = New Collection
+    newKey = tgt.Parent.Name & "!" & tgt.Address(False, False)
+    frontier.Add newKey
+    visited.Add newKey, 0
+    pathDict.Add newKey, newKey
+    ReDim outArr(1 To 5000, 1 To 6)
+    outCount = 0
+    For lvl = 1 To 4
+        Set nextFrontier = New Collection
+        For Each key In frontier
+            ' 키에서 셀을 찾아 종속을 가져와요.
+            Dim p() As String, c2 As Range
+            p = Split(CStr(key), "!")
+            On Error Resume Next
+            Set c2 = ActiveWorkbook.Sheets(p(0)).Range(p(1))
+            On Error GoTo 0
+            If Not c2 Is Nothing Then
+                Set depCol = GetDependentsList(c2)
+                For i = 1 To depCol.Count
+                    newKey = CStr(depCol(i))
+                    If Not visited.Exists(newKey) Then
+                        visited.Add newKey, lvl
+                        pathDict.Add newKey, pathDict(CStr(key)) & " -> " & newKey
+                        outCount = outCount + 1
+                        If outCount > 5000 Then Exit For
+                        outArr(outCount, 1) = lvl
+                        outArr(outCount, 2) = pathDict(newKey)
+                        outArr(outCount, 3) = Split(newKey, "!")(0)
+                        outArr(outCount, 4) = Split(newKey, "!")(1)
+                        On Error Resume Next
+                        outArr(outCount, 5) = "'" & ActiveWorkbook.Sheets(Split(newKey, "!")(0)).Range(Split(newKey, "!")(1)).Formula
+                        outArr(outCount, 6) = ActiveWorkbook.Sheets(Split(newKey, "!")(0)).Range(Split(newKey, "!")(1)).Value
+                        On Error GoTo 0
+                        nextFrontier.Add newKey
+                    End If
+                Next i
+            End If
+        Next key
+        Set frontier = nextFrontier
+        If frontier.Count = 0 Then Exit For
+    Next lvl
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = False
+    On Error Resume Next
+    ActiveWorkbook.Sheets("종속셀_4단계목록").Delete
+    On Error GoTo 0
+    Application.DisplayAlerts = True
+    Set outWs = ActiveWorkbook.Sheets.Add(After:=ActiveWorkbook.Sheets(ActiveWorkbook.Sheets.Count))
+    outWs.Name = "종속셀_4단계목록"
+    outWs.Range("A1:F1").Value = Array("단계", "경로", "시트", "셀", "수식", "값")
+    If outCount > 0 Then
+        outWs.Range("A2").Resize(outCount, 6).Value = outArr
+    End If
+    outWs.Columns("A:F").AutoFit
+    Application.ScreenUpdating = True
+    total = outCount
+    MsgBox total & "개의 종속 셀을 찾았어요. (최대 4단계)"
+End Sub
+
+' ===== 목록에서 딱 그 위치로 이동 =====
+Sub 목록에서_정확히이동()
+    Dim wsName As String, addr As String
+    Dim tgt As Range
+    If ActiveSheet.Name <> "종속셀_4단계목록" Then
+        MsgBox "종속셀 목록 시트에서 실행해주세요."
+        Exit Sub
+    End If
+    If ActiveCell.Row < 2 Then Exit Sub
+    wsName = Cells(ActiveCell.Row, 3).Value
+    addr = Cells(ActiveCell.Row, 4).Value
+    If wsName = "" Or addr = "" Then Exit Sub
+    On Error Resume Next
+    Set tgt = ActiveWorkbook.Sheets(wsName).Range(addr)
+    On Error GoTo 0
+    If tgt Is Nothing Then
+        MsgBox "시트나 셀을 못 찾았어요: " & wsName & "!" & addr
+        Exit Sub
+    End If
+    GotoExact tgt
+End Sub
